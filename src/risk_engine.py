@@ -1,17 +1,46 @@
-"""银行客户经理信贷初筛与风险评分引擎（规则评分卡版）。
+"""个人信贷初筛引擎：准入红线 + 五维评分卡 + 独立额度测算 + 方案对比。
 
-说明：
-- 本模块采用可解释的透明规则评分卡（满分 100 分），便于业务理解与面试讲解。
-- 仅供教学与简历演示使用，不构成真实银行信贷审批标准。
+判断顺序（先红线、后打分）：
+1. 准入红线：触发任意一条即不通过，不允许用其他维度的高分抵消；
+2. 五维评分卡：满分 100 分，每一分扣在哪里都能解释；
+3. 参考额度：只由客户的收入、负债和资质决定，与客户想借多少无关。
+
+所有阈值集中在 POLICY 中，均为演示参数，不代表任何真实银行的审批标准。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+POLICY: dict[str, float] = {
+    "min_age": 18,
+    "max_age_at_maturity": 65,     # 贷款到期时的最高年龄
+    "min_working_age": 16,         # 法定最低就业年龄，用于校验工龄
+    "comfort_dti": 0.50,           # 额度测算使用的负债收入比上限
+    "max_dti": 0.65,               # 负债收入比红线
+    "max_overdue": 3,              # 近 12 个月逾期次数达到该值即触发红线
+    "min_credit_score": 550,       # 模拟信用分红线
+    "max_unsecured_amount": 500_000,  # 纯信用产品的演示额度上限
+    "min_loan_amount": 10_000,     # 起贷金额
+}
 
+TERM_OPTIONS = [6, 12, 24, 36, 48, 60]
+
+OCCUPATIONS = [
+    "国企/机关/事业单位",
+    "上市/大型民企职员",
+    "普通民企职员",
+    "小微企业主/个体户",
+    "自由职业/灵活就业",
+]
+SELF_EMPLOYED = ("小微企业主/个体户", "自由职业/灵活就业")
+
+
+# --------------------------------------------------------------------------- #
+# 还款计算
+# --------------------------------------------------------------------------- #
 def calc_equal_installment_payment(principal: float, annual_rate_pct: float, term_months: int) -> float:
-    """计算等额本息每月还款额。"""
+    """等额本息每月还款额。"""
     if principal <= 0 or term_months <= 0:
         return 0.0
     monthly_rate = annual_rate_pct / 100.0 / 12.0
@@ -21,23 +50,25 @@ def calc_equal_installment_payment(principal: float, annual_rate_pct: float, ter
     return principal * monthly_rate * factor / (factor - 1)
 
 
+def calc_affordable_principal(monthly_payment: float, annual_rate_pct: float, term_months: int) -> float:
+    """由可承受月供反推本金（等额本息公式的逆运算）。"""
+    if monthly_payment <= 0 or term_months <= 0:
+        return 0.0
+    return monthly_payment / calc_equal_installment_payment(1.0, annual_rate_pct, term_months)
+
+
 def compare_repayment_methods(principal: float, annual_rate_pct: float, term_months: int) -> dict[str, Any]:
     """对比等额本息与等额本金两种还款方式。"""
     if principal <= 0 or term_months <= 0:
         raise ValueError("贷款金额和期限必须大于 0")
     monthly_rate = annual_rate_pct / 100.0 / 12.0
 
-    # 等额本息
     emi = calc_equal_installment_payment(principal, annual_rate_pct, term_months)
     emi_total = emi * term_months
     emi_interest = emi_total - principal
 
-    # 等额本金
     monthly_principal = principal / term_months
-    first_month_ep = monthly_principal + principal * monthly_rate
-    last_month_ep = monthly_principal + monthly_principal * monthly_rate
     ep_interest = (term_months + 1) * principal * monthly_rate / 2.0
-    ep_total = principal + ep_interest
 
     return {
         "equal_installment": {
@@ -45,20 +76,23 @@ def compare_repayment_methods(principal: float, annual_rate_pct: float, term_mon
             "monthly_payment": round(emi, 2),
             "total_interest": round(emi_interest, 2),
             "total_repayment": round(emi_total, 2),
-            "feature": "每月还款额固定，前期月供压力更小，适合收入稳定的工薪客户。",
+            "feature": "每月还款额固定，前期压力较小，适合收入稳定的工薪客户。",
         },
         "equal_principal": {
             "name": "等额本金",
-            "first_month_payment": round(first_month_ep, 2),
-            "last_month_payment": round(last_month_ep, 2),
+            "first_month_payment": round(monthly_principal + principal * monthly_rate, 2),
+            "last_month_payment": round(monthly_principal * (1 + monthly_rate), 2),
             "total_interest": round(ep_interest, 2),
-            "total_repayment": round(ep_total, 2),
-            "feature": "前期月供较高但逐月递减，总利息更少，适合当前现金流充裕的客户。",
+            "total_repayment": round(principal + ep_interest, 2),
+            "feature": "前期月供较高、逐月递减，总利息更少，适合当前现金流充裕的客户。",
         },
         "interest_saved_by_ep": round(max(0.0, emi_interest - ep_interest), 2),
     }
 
 
+# --------------------------------------------------------------------------- #
+# 五维评分卡：每个函数返回（得分，内部风险提示）
+# --------------------------------------------------------------------------- #
 def _score_credit(credit_score: int) -> tuple[int, str | None]:
     if credit_score >= 760:
         return 30, None
@@ -75,10 +109,10 @@ def _score_overdue(overdue_12m: int) -> tuple[int, str | None]:
     if overdue_12m == 0:
         return 25, None
     if overdue_12m == 1:
-        return 16, "近 12 个月存在 1 次逾期，需确认是否为短期遗忘及是否已结清"
+        return 16, "近 12 个月有 1 次逾期，需确认原因及是否已结清"
     if overdue_12m == 2:
-        return 8, "近 12 个月逾期达 2 次，还款履约稳定性存疑"
-    return 0, f"近 12 个月逾期达 {overdue_12m} 次，触发审慎红线提示"
+        return 8, "近 12 个月逾期 2 次，还款稳定性存疑"
+    return 0, f"近 12 个月逾期 {overdue_12m} 次"
 
 
 def _score_dti(combined_dti: float) -> tuple[int, str | None]:
@@ -87,8 +121,8 @@ def _score_dti(combined_dti: float) -> tuple[int, str | None]:
     if combined_dti <= 0.50:
         return 18, "综合负债收入比处于 35%–50%，月供有一定压力"
     if combined_dti <= 0.65:
-        return 10, "综合负债收入比超过 50%，建议降低申请金额或拉长期限"
-    return 2, "综合负债收入比高于 65%，偿债覆盖能力不足"
+        return 10, "综合负债收入比超过 50%，建议降低金额或拉长期限"
+    return 0, "综合负债收入比超过 65%，偿债能力不足"
 
 
 def _score_stability(occupation: str, work_years: int) -> tuple[int, str | None]:
@@ -99,14 +133,13 @@ def _score_stability(occupation: str, work_years: int) -> tuple[int, str | None]
         "小微企业主/个体户": 3,
         "自由职业/灵活就业": 2,
     }
-    base = base_map.get(occupation, 3)
     year_bonus = 4 if work_years >= 5 else (3 if work_years >= 3 else (2 if work_years >= 1 else 0))
-    total = min(10, base + year_bonus)
+    total = min(10, base_map.get(occupation, 3) + year_bonus)
     reason = None
     if work_years < 1:
         reason = "当前工作/经营年限不足 1 年，收入稳定性有待观察"
-    elif occupation in ("小微企业主/个体户", "自由职业/灵活就业"):
-        reason = f"{occupation}收入波动相对较大，建议核验近 6–12 个月银行流水"
+    elif occupation in SELF_EMPLOYED:
+        reason = "收入波动相对较大，建议核验近 6–12 个月银行流水"
     return total, reason
 
 
@@ -116,10 +149,50 @@ def _score_aum(bank_aum_wan: float) -> tuple[int, str | None]:
     if bank_aum_wan >= 5:
         return 7, None
     if bank_aum_wan >= 1:
-        return 4, "本行金融资产贡献一般，可同步沟通代发工资/理财沉淀"
-    return 1, "尚未在本行沉淀资产，属于新拓展客户，交叉营销空间较大"
+        return 4, "本行资产沉淀一般，可同步沟通代发工资或存款"
+    return 1, "尚未在本行沉淀资产，属于新拓展客户"
 
 
+def _qualification_factor(qualification_score: int) -> float:
+    """资质系数：按不含 DTI 的四个维度（满分 75）折算，因此与申请金额无关。"""
+    if qualification_score >= 58:
+        return 1.0
+    if qualification_score >= 45:
+        return 0.8
+    return 0.5
+
+
+# --------------------------------------------------------------------------- #
+# 输入校验
+# --------------------------------------------------------------------------- #
+def validate_inputs(
+    *, age: int, work_years: int, monthly_income: float, existing_monthly_debt: float,
+    credit_score: int, overdue_12m: int, loan_amount: float, loan_term_months: int, bank_aum_wan: float,
+) -> list[str]:
+    """返回输入错误列表；为空表示通过。"""
+    errors: list[str] = []
+    if age < POLICY["min_age"] or age > 70:
+        errors.append("客户年龄需在 18 至 70 岁之间")
+    if work_years < 0 or work_years > max(0, age - POLICY["min_working_age"]):
+        errors.append(f"{age} 岁客户的工作年限不可能达到 {work_years} 年，请核对年龄或工龄")
+    if monthly_income <= 0:
+        errors.append("月收入必须大于 0")
+    if existing_monthly_debt < 0:
+        errors.append("现有月负债不能为负数")
+    if loan_amount <= 0 or loan_term_months <= 0:
+        errors.append("申请金额和贷款期限必须大于 0")
+    if credit_score < 300 or credit_score > 900:
+        errors.append("模拟信用分需在 300 至 900 之间")
+    if overdue_12m < 0:
+        errors.append("逾期次数不能为负数")
+    if bank_aum_wan < 0:
+        errors.append("本行资产不能为负数")
+    return errors
+
+
+# --------------------------------------------------------------------------- #
+# 主评估
+# --------------------------------------------------------------------------- #
 def assess_customer_risk(
     *,
     age: int,
@@ -134,128 +207,261 @@ def assess_customer_risk(
     annual_rate_pct: float = 4.2,
     bank_aum_wan: float = 0.0,
 ) -> dict[str, Any]:
-    """对个人信贷客户执行初步风险评估，并输出客户经理操作指引与沟通话术。"""
-    if age < 18 or age > 70:
-        raise ValueError("客户年龄需在 18 至 70 岁之间")
-    if monthly_income <= 0:
-        raise ValueError("月收入必须大于 0")
-    if existing_monthly_debt < 0:
-        raise ValueError("现有月负债不能为负数")
-    if loan_amount <= 0 or loan_term_months <= 0:
-        raise ValueError("申请金额和贷款期限必须大于 0")
-    if credit_score < 300 or credit_score > 900:
-        raise ValueError("模拟信用分需在 300 至 900 之间")
-    if overdue_12m < 0:
-        raise ValueError("逾期次数不能为负数")
-    if bank_aum_wan < 0:
-        raise ValueError("本行资产不能为负数")
+    """对个人信贷客户做初筛，输出结论、额度、材料和话术。"""
+    errors = validate_inputs(
+        age=age, work_years=work_years, monthly_income=monthly_income,
+        existing_monthly_debt=existing_monthly_debt, credit_score=credit_score, overdue_12m=overdue_12m,
+        loan_amount=loan_amount, loan_term_months=loan_term_months, bank_aum_wan=bank_aum_wan,
+    )
+    if errors:
+        raise ValueError("；".join(errors))
 
-    new_monthly_payment = calc_equal_installment_payment(loan_amount, annual_rate_pct, loan_term_months)
+    payment = calc_equal_installment_payment(loan_amount, annual_rate_pct, loan_term_months)
     existing_dti = existing_monthly_debt / monthly_income
-    combined_dti = (existing_monthly_debt + new_monthly_payment) / monthly_income
+    combined_dti = (existing_monthly_debt + payment) / monthly_income
 
     credit_pts, credit_note = _score_credit(credit_score)
     overdue_pts, overdue_note = _score_overdue(overdue_12m)
     dti_pts, dti_note = _score_dti(combined_dti)
     stability_pts, stability_note = _score_stability(occupation, work_years)
     aum_pts, aum_note = _score_aum(bank_aum_wan)
+    qualification = credit_pts + overdue_pts + stability_pts + aum_pts
+    total_score = qualification + dti_pts
 
-    total_score = credit_pts + overdue_pts + dti_pts + stability_pts + aum_pts
-    reasons = [note for note in [credit_note, overdue_note, dti_note, stability_note, aum_note] if note]
+    # ---- 准入红线：customer = 客户本身不满足；plan = 换个方案可能满足 ----
+    customer_vetoes: list[str] = []
+    plan_vetoes: list[str] = []
+    if overdue_12m >= POLICY["max_overdue"]:
+        customer_vetoes.append(f"近 12 个月逾期 {overdue_12m} 次，达到 {POLICY['max_overdue']} 次红线")
+    if credit_score < POLICY["min_credit_score"]:
+        customer_vetoes.append(f"模拟信用分 {credit_score}，低于 {POLICY['min_credit_score']} 分红线")
+    if existing_dti >= POLICY["comfort_dti"]:
+        customer_vetoes.append(f"现有负债已占收入 {existing_dti * 100:.0f}%，没有新增月供空间")
 
-    # 参考安全额度（以综合 DTI 不超过 50% 反推大致可承受月供）
-    safe_extra_payment = max(0.0, monthly_income * 0.50 - existing_monthly_debt)
-    if new_monthly_payment > 0:
-        suggested_max_amount = round(min(loan_amount * 1.2, loan_amount * (safe_extra_payment / new_monthly_payment)) / 10000) * 10000
+    max_term = max(0, int((POLICY["max_age_at_maturity"] - age) * 12))
+    if max_term < min(TERM_OPTIONS):
+        customer_vetoes.append(f"客户 {age} 岁，到期年龄将超过 {POLICY['max_age_at_maturity']} 岁上限")
+    elif loan_term_months > max_term:
+        plan_vetoes.append(
+            f"贷款到期时约 {age + loan_term_months / 12:.0f} 岁，超过 {POLICY['max_age_at_maturity']} 岁上限，"
+            f"期限最长 {max_term} 个月"
+        )
+    if combined_dti > POLICY["max_dti"]:
+        plan_vetoes.append(f"加上本次月供后负债收入比为 {combined_dti * 100:.0f}%，超过 {POLICY['max_dti'] * 100:.0f}% 红线")
+
+    # ---- 参考额度：不使用 loan_amount，保证与申请金额无关 ----
+    capacity = calc_affordable_principal(
+        monthly_income * POLICY["comfort_dti"] - existing_monthly_debt, annual_rate_pct, loan_term_months
+    )
+    limit = min(capacity * _qualification_factor(qualification), POLICY["max_unsecured_amount"])
+    suggested = int(limit // 1000) * 1000
+    if customer_vetoes or loan_term_months > max_term or suggested < POLICY["min_loan_amount"]:
+        suggested = 0
+
+    over_limit = loan_amount > suggested
+    notes = [n for n in (credit_note, overdue_note, dti_note, stability_note, aum_note) if n]
+    if not (customer_vetoes or plan_vetoes) and over_limit:
+        notes.insert(0, f"申请金额高于参考额度 {suggested / 10000:.1f} 万元" if suggested else "测算后的参考额度低于起贷金额")
+
+    if customer_vetoes:
+        status = "decline"
+    elif plan_vetoes:
+        status = "adjust"
+    elif total_score < 60:
+        status = "decline"
+    elif total_score >= 80 and overdue_12m <= 1 and combined_dti <= POLICY["comfort_dti"] and not over_limit:
+        status = "recommend"
     else:
-        suggested_max_amount = 0.0
-    suggested_max_amount = max(0.0, suggested_max_amount)
+        status = "review"
 
-    if total_score >= 80 and overdue_12m <= 1 and combined_dti <= 0.55:
-        risk_level = "低风险"
-        segment_tag = "优质潜力客"
-        decision = "建议优先跟进推进，可尝试申请优势利率及快速通道"
-        products = [
-            "标准信用消费贷 / 公积金快贷（主推）",
-            "信用卡分期或备用金（备用补充）",
-            "交叉营销：本行理财、定期存款、手机银行活跃绑定",
-        ]
-        documents = [
-            "身份证原件与实名手机号",
-            "近 6 个月工资代发或常用银行卡流水",
-            "公积金/个税 APP 收入记录截图",
-        ]
-        rm_script = (
-            "您好！根据您目前的收入稳定性和信用情况，初步测算您的资质非常不错，"
-            f"本次申请 {loan_amount / 10000:.1f} 万元、预计每月还款约 {new_monthly_payment:,.0f} 元，"
-            "整体在比较舒适的承受范围内。如果您方便补充近半年流水和个税/公积金信息，"
-            "我这边可以帮您优先准备申请材料并关注近期优惠利率活动。"
-            "另外提醒您，最终额度和利率以我行正式审批为准。"
-        )
-    elif total_score >= 60 and overdue_12m <= 2:
-        risk_level = "中风险"
-        segment_tag = "审慎关注客"
-        decision = "建议人工尽调复核，视情况调整金额、期限或补充增信"
-        products = [
-            "小额分期消费贷（适当控额）",
-            "存单/房产等抵质押类贷款（如有担保物可显著提升通过率）",
-            "拉长期限方案（降低月供压力）",
-        ]
-        documents = [
-            "身份证及婚姻/居住证明",
-            "近 12 个月主账户银行流水（核验稳定现金流）",
-            "现有贷款或信用卡对账单 / 结清证明（如有）",
-            "可选增信：房产证、定期存单、保单或共同借款人资料",
-        ]
-        if occupation in ("小微企业主/个体户",):
-            documents.append("营业执照及近半年经营对公/收款流水")
-        rm_script = (
-            "您好！感谢您的信任。初步测算下来，您的申请有一定机会，不过系统提示在"
-            f"【{'、'.join(reasons[:2]) if reasons else '部分风险指标'}】方面还需要进一步核实。"
-            "为了帮您提升通过率并减轻还款压力，我建议我们可以先考虑两个方案："
-            f"一是适当调整额度到 {max(3.0, suggested_max_amount / 10000):.0f} 万元左右或延长还款期限；"
-            "二是补充更完整的收入流水或担保资产。您看哪种方式更适合您？"
-        )
-    else:
-        risk_level = "高风险"
-        segment_tag = "暂缓准入客"
-        decision = "建议暂缓提交信用贷申请，合规婉拒并做好长期关系维护"
-        products = [
-            "暂不推荐新增纯信用贷款",
-            "可先提供储蓄存款、零钱理财等低风险基础金融服务",
-            "若确有紧急资金需求且有足值抵押物，可转介抵押贷专员评估",
-        ]
-        documents = [
-            "暂无需集中收集放款资料；如客户提出异议，可协助指导其自行查询个人征信报告",
-            "做好沟通记录，避免向客户承诺“包通过”或推荐外部不明中介",
-        ]
-        rm_script = (
-            "您好！非常感谢您联系我们。根据您目前的初步情况，系统评估现阶段直接申请信用贷款的"
-            "通过率可能不太理想，而且强行提交申请还可能增加征信查询记录。"
-            "从保护您信用记录和资金安全的角度出发，我更建议您先暂缓办理：接下来 3–6 个月保持按时还款、"
-            "适当降低信用卡使用率并结清小额零散负债。后续条件改善后，随时联系我，我再为您重新测算。"
-        )
+    profile = _build_profile(
+        status=status, occupation=occupation, loan_amount=loan_amount, payment=payment, suggested=suggested,
+        overdue_12m=overdue_12m, credit_score=credit_score, combined_dti=combined_dti, over_limit=over_limit,
+        term_over=loan_term_months > max_term, max_term=max_term,
+    )
+    return {
+        "status": status,
+        "total_score": total_score,
+        "combined_dti": combined_dti,
+        "existing_dti": existing_dti,
+        "new_monthly_payment": round(payment, 2),
+        "suggested_max_amount": float(suggested),
+        "max_term_months": max_term,
+        "customer_vetoes": customer_vetoes,
+        "plan_vetoes": plan_vetoes,
+        "vetoes": customer_vetoes + plan_vetoes,
+        "reasons": notes,
+        "score_breakdown": [
+            {"维度": "信用评分", "得分": credit_pts, "满分": 30},
+            {"维度": "历史逾期", "得分": overdue_pts, "满分": 25},
+            {"维度": "负债收入比", "得分": dti_pts, "满分": 25},
+            {"维度": "收入稳定性", "得分": stability_pts, "满分": 10},
+            {"维度": "本行资产", "得分": aum_pts, "满分": 10},
+        ],
+        **profile,
+    }
 
-    score_breakdown = [
-        {"维度": "信用评分", "得分": credit_pts, "满分": 30},
-        {"维度": "历史逾期", "得分": overdue_pts, "满分": 25},
-        {"维度": "综合负债比(DTI)", "得分": dti_pts, "满分": 25},
-        {"维度": "收入稳定性", "得分": stability_pts, "满分": 10},
-        {"维度": "本行资产(AUM)", "得分": aum_pts, "满分": 10},
+
+def _build_profile(
+    *, status: str, occupation: str, loan_amount: float, payment: float, suggested: float, overdue_12m: int,
+    credit_score: int, combined_dti: float, over_limit: bool, term_over: bool, max_term: int,
+) -> dict[str, Any]:
+    """根据结论生成标签、产品、材料和对客话术。
+
+    话术只说客户听得懂、可以对外说的内容；内部风险提示不会写进去。
+    """
+    amount_wan = f"{loan_amount / 10000:g}"
+    suggested_wan = f"{suggested / 10000:g}"
+    closing = "最终额度和利率以我行正式审批为准。"
+    review_docs = [
+        "身份证及婚姻/居住证明",
+        "近 12 个月主账户银行流水",
+        "现有贷款、信用卡对账单或结清证明",
+        "可选增信：共同借款人收入证明、定期存单、房产证等",
     ]
+    if occupation == "小微企业主/个体户":
+        review_docs.append("营业执照及近半年经营收款流水")
+
+    if status == "recommend":
+        return {
+            "risk_level": "低风险",
+            "segment_tag": "优先跟进",
+            "decision": "建议优先跟进，可按当前方案准备申请材料。",
+            "products": ["信用消费贷（主推）", "信用卡分期（备选）", "放款后可维护代发工资、存款等日常业务"],
+            "documents": ["身份证原件与实名手机号", "近 6 个月工资或常用账户流水", "公积金/个税收入记录"],
+            "rm_script": (
+                f"您好！按您提供的信息初步测算，申请 {amount_wan} 万元，每月大约还 {payment:,.0f} 元，"
+                "占收入的比例比较合适。您方便的话，准备一下近半年流水和个税或公积金记录，我帮您整理申请材料。"
+                + closing
+            ),
+        }
+
+    if status == "adjust":
+        if term_over:
+            years = max_term / 12
+            tip = f"按您的年龄，这笔贷款期限最长可以做 {years:g} 年，我们需要先把期限缩短，再重新算月供和金额。"
+        elif suggested:
+            tip = f"按当前期限，比较稳妥的金额在 {suggested_wan} 万元以内。我们也可以看看延长期限，或增加共同借款人。"
+        else:
+            tip = "目前每月可用于还款的空间比较小，建议先结清一部分现有借款，或增加共同借款人后再重新测算。"
+        return {
+            "risk_level": "高风险",
+            "segment_tag": "方案需调整",
+            "decision": "当前方案触发红线，不建议按此提交；调整金额、期限或借款人后重新测算。",
+            "products": ["降低金额或调整期限后的信用消费贷", "增加共同借款人的联合申请", "有足值抵押物时，转介抵押贷专员评估"],
+            "documents": review_docs,
+            "rm_script": (
+                f"您好！按申请 {amount_wan} 万元测算，每月大约还 {payment:,.0f} 元。" + tip
+                + "我把几种方案的月供和总利息列给您，您比较一下。" + closing
+            ),
+        }
+
+    if status == "review":
+        asks = []
+        if overdue_12m:
+            asks.append("之前逾期的情况和结清时间")
+        if occupation in SELF_EMPLOYED:
+            asks.append("近一年的收款流水")
+        if credit_score < 700:
+            asks.append("近期其他贷款或信用卡的申请情况")
+        if combined_dti > 0.35:
+            asks.append("现有借款的每月还款明细")
+        asks = asks or ["收入和现有借款的证明"]
+        if over_limit and suggested:
+            tip = f"另外，按目前情况测算，{suggested_wan} 万元以内会更稳妥，您看是否考虑调整金额。"
+        else:
+            tip = "金额本身在可承受范围内，材料核实清楚后就可以继续往下走。"
+        return {
+            "risk_level": "中风险",
+            "segment_tag": "人工复核",
+            "decision": "建议人工尽调复核，核实材料后再决定是否提交。",
+            "products": ["控制额度的信用消费贷", "存单或房产等抵质押类贷款（如有担保物）", "增加共同借款人的联合申请"],
+            "documents": review_docs,
+            "rm_script": "您好！您的申请可以继续评估，我需要先和您核实一下" + "、".join(asks[:3]) + "。" + tip + closing,
+        }
 
     return {
-        "total_score": total_score,
-        "risk_level": risk_level,
-        "segment_tag": segment_tag,
-        "decision": decision,
-        "existing_dti": existing_dti,
-        "combined_dti": combined_dti,
-        "new_monthly_payment": round(new_monthly_payment, 2),
-        "suggested_max_amount": suggested_max_amount,
-        "reasons": reasons,
-        "products": products,
-        "documents": documents,
-        "rm_script": rm_script,
-        "score_breakdown": score_breakdown,
+        "risk_level": "高风险",
+        "segment_tag": "暂缓申请",
+        "decision": "建议暂缓提交信用贷款申请，说明原因并保持联系。",
+        "products": ["暂不推荐新增信用贷款", "可提供储蓄、账户管理等基础服务"],
+        "documents": ["暂不收集申请材料", "客户有异议时，可指导其自行查询个人征信报告", "做好沟通记录，不承诺“包通过”，不推荐外部中介"],
+        "rm_script": (
+            "您好！感谢您联系我们。按目前的情况，现在申请信用贷款不太合适，提交后还会增加一次征信查询记录。"
+            "建议您先按时还款，逐步结清小额借款，过 3 到 6 个月我们再重新评估。"
+            "如果您现在还款有困难，也请告诉我，我帮您问一下可以申请的协商办法。"
+        ),
     }
+
+
+# --------------------------------------------------------------------------- #
+# 方案对比
+# --------------------------------------------------------------------------- #
+def compare_loan_plans(
+    customer: dict[str, Any], *, loan_amount: float, loan_term_months: int, annual_rate_pct: float,
+    co_income: float = 0.0, co_debt: float = 0.0,
+) -> list[dict[str, Any]]:
+    """对比当前方案、降低金额、拉长期限、增加共同借款人四种做法。
+
+    customer 包含 age / occupation / work_years / monthly_income / existing_monthly_debt /
+    credit_score / overdue_12m / bank_aum_wan。每个方案都重新走一遍完整评估，红线同样生效。
+    """
+
+    def evaluate(name: str, amount: float, term: int, note: str, **override: Any) -> dict[str, Any]:
+        result = assess_customer_risk(
+            **{**customer, **override}, loan_amount=amount, loan_term_months=term, annual_rate_pct=annual_rate_pct
+        )
+        payment = result["new_monthly_payment"]
+        return {
+            "name": name, "amount": amount, "term": term, "payment": payment,
+            "interest": calc_equal_installment_payment(amount, annual_rate_pct, term) * term - amount,
+            "dti": result["combined_dti"], "status": result["status"], "risk_level": result["risk_level"],
+            "segment_tag": result["segment_tag"], "note": note, "recommended": False,
+        }
+
+    current = evaluate("当前方案", loan_amount, loan_term_months, "客户原始诉求")
+    base = assess_customer_risk(
+        **customer, loan_amount=loan_amount, loan_term_months=loan_term_months, annual_rate_pct=annual_rate_pct
+    )
+    plans = [current]
+    if base["customer_vetoes"]:
+        return plans  # 客户本身触发红线，换方案没有意义
+
+    max_term = base["max_term_months"]
+    allowed = [t for t in TERM_OPTIONS if t <= max_term]
+    usable_term = loan_term_months if loan_term_months <= max_term else max(allowed)
+    at_usable = assess_customer_risk(
+        **customer, loan_amount=loan_amount, loan_term_months=usable_term, annual_rate_pct=annual_rate_pct
+    )
+
+    if usable_term != loan_term_months:
+        plans.append(evaluate("缩短期限", loan_amount, usable_term, "满足到期年龄要求"))
+
+    cap = at_usable["suggested_max_amount"]
+    if 0 < cap < loan_amount:
+        plans.append(evaluate("降低金额", cap, usable_term, "降到参考额度以内"))
+
+    longer = [t for t in allowed if t > usable_term]
+    if longer:
+        fits = [
+            t for t in longer
+            if assess_customer_risk(
+                **customer, loan_amount=loan_amount, loan_term_months=t, annual_rate_pct=annual_rate_pct
+            )["suggested_max_amount"] >= loan_amount
+        ]
+        term = fits[0] if fits else longer[-1]
+        plans.append(evaluate("拉长期限", loan_amount, term, "月供下降，总利息增加"))
+
+    if co_income > 0:
+        plans.append(evaluate(
+            "增加共同借款人", loan_amount, usable_term, "需同时核查对方征信",
+            monthly_income=customer["monthly_income"] + co_income,
+            existing_monthly_debt=customer["existing_monthly_debt"] + co_debt,
+        ))
+
+    # 推荐顺序：结论等级优先，其次尽量满足原金额，再比总利息
+    rank = {"recommend": 0, "review": 1}
+    passable = [p for p in plans if p["status"] in rank and p["dti"] <= POLICY["comfort_dti"]]
+    if passable:
+        min(passable, key=lambda p: (rank[p["status"]], -p["amount"], p["interest"]))["recommended"] = True
+    return plans
