@@ -10,8 +10,16 @@ from streamlit.testing.v1 import AppTest
 
 from src.disclosure import annualized_irr_pct, build_cost_disclosure
 from src.faq_assistant import load_faq_kb, match_faq, parse_loan_calculation
-from src.risk_engine import assess_customer_risk, calc_affordable_principal, calc_equal_installment_payment, compare_loan_plans
-from src.validation import ks_auc, score_curve
+from src.risk_engine import (
+    PROHIBITED_PURPOSES,
+    assess_customer_risk,
+    build_repayment_schedule,
+    calc_affordable_principal,
+    calc_equal_installment_payment,
+    compare_loan_plans,
+    run_stress_test,
+)
+from src.validation import cutoff_curve, cutoff_metrics, ks_auc, score_curve, segment_validation_table
 
 ROOT = Path(__file__).resolve().parent.parent
 GOOD = dict(age=35, occupation="国企/机关/事业单位", work_years=10, monthly_income=10000.0, existing_monthly_debt=0.0,
@@ -22,7 +30,7 @@ def assess(amount=100_000, term=36, rate=4.2, **override):
     return assess_customer_risk(**{**GOOD, **override}, loan_amount=amount, loan_term_months=term, annual_rate_pct=rate)
 
 
-# ---- 评分与红线 ----
+# ---- 评分、红线与用途合规 ----
 def test_high_dti_cannot_be_offset_by_other_scores():
     result = assess(existing_monthly_debt=9000.0)
     assert result["total_score"] >= 60 and result["status"] == "decline" and result["suggested_max_amount"] == 0
@@ -30,6 +38,24 @@ def test_high_dti_cannot_be_offset_by_other_scores():
 
 def test_suggested_amount_does_not_depend_on_requested_amount():
     assert len({assess(amount=a)["suggested_max_amount"] for a in (10_000, 100_000, 300_000, 2_000_000)}) == 1
+
+
+def test_guarantee_fee_links_payment_dti_and_limit():
+    no_fee = assess(amount=150_000, term=36, rate=4.2, guarantee_rate_pct=0.0)
+    with_fee = assess(amount=150_000, term=36, rate=4.2, guarantee_rate_pct=2.0)
+    assert with_fee["monthly_guarantee_fee"] == pytest.approx(250.0)
+    assert with_fee["new_monthly_payment"] > no_fee["new_monthly_payment"]
+    assert with_fee["combined_dti"] > no_fee["combined_dti"]
+    assert with_fee["suggested_max_amount"] <= no_fee["suggested_max_amount"]
+
+
+def test_prohibited_purpose_triggers_veto():
+    res = assess(loan_purpose=PROHIBITED_PURPOSES[0])
+    assert res["purpose_veto"] and res["status"] == "decline" and res["suggested_max_amount"] == 0
+    assert res["segment_tag"] == "用途不合规"
+    plans = compare_loan_plans(GOOD, loan_amount=100_000, loan_term_months=36, annual_rate_pct=4.2,
+                               loan_purpose=PROHIBITED_PURPOSES[0])
+    assert len(plans) == 1
 
 
 def test_age_at_maturity_is_a_red_line():
@@ -59,6 +85,22 @@ def test_recommended_plan_is_affordable():
     assert len(best) == 1 and best[0]["dti"] <= 0.5 and best[0]["name"] != "当前方案"
 
 
+def test_stress_test_dti_increases_under_shock():
+    rows = run_stress_test(monthly_income=12000, existing_monthly_debt=2000, loan_amount=150_000,
+                           loan_term_months=36, annual_rate_pct=4.2, guarantee_rate_pct=1.0)
+    assert len(rows) == 4
+    assert rows[3]["综合DTI"] > rows[1]["综合DTI"] > rows[0]["综合DTI"]
+    assert rows[3]["综合DTI"] > rows[2]["综合DTI"] > rows[0]["综合DTI"]
+
+
+@pytest.mark.parametrize("method", ["equal_installment", "equal_principal"])
+def test_repayment_schedule_sums_to_principal(method):
+    sched = build_repayment_schedule(120_000, 4.2, 36, method=method)
+    assert len(sched["monthly"]) == 36 and len(sched["yearly"]) == 3
+    assert sum(r["偿还本金"] for r in sched["monthly"]) == pytest.approx(120_000, abs=0.2)
+    assert sched["monthly"][-1]["剩余本金"] == 0.0
+
+
 # ---- 成本明示 ----
 def test_cost_without_fees_equals_contract_rate():
     assert build_cost_disclosure(principal=120_000, annual_rate_pct=3.85, term_months=36)["total_annual_pct"] == pytest.approx(3.85)
@@ -67,7 +109,7 @@ def test_cost_without_fees_equals_contract_rate():
 def test_fee_items_add_up_to_total():
     d = build_cost_disclosure(principal=120_000, annual_rate_pct=3.85, term_months=36, guarantee_rate_pct=1, upfront_fee=600)
     assert sum(i["折算年化"] for i in d["items"]) == pytest.approx(d["total_annual_pct"])
-    assert d["total_annual_pct"] > 4.85  # 按初始本金收费，实际成本高于名义费率相加
+    assert d["total_annual_pct"] > 4.85
 
 
 def test_irr_single_period():
@@ -103,10 +145,22 @@ def test_parse_calculation(query, expected):
     assert parse_loan_calculation(query) == expected
 
 
-# ---- 数据与页面 ----
+# ---- 数据、检验与页面 ----
 def test_score_ranks_defaults_better_than_random():
-    ks, _, auc = ks_auc(score_curve(pd.read_csv(ROOT / "data" / "mock_customers.csv", encoding="utf-8-sig")))
+    df = pd.read_csv(ROOT / "data" / "mock_customers.csv", encoding="utf-8-sig")
+    ks, _, auc = ks_auc(score_curve(df))
     assert ks > 0.2 and auc > 0.6
+
+
+def test_cutoff_and_segment_validation():
+    df = pd.read_csv(ROOT / "data" / "mock_customers.csv", encoding="utf-8-sig")
+    c60 = cutoff_metrics(df, 60)
+    c80 = cutoff_metrics(df, 80)
+    assert c80["通过率"] < c60["通过率"]
+    assert c80["坏客户拦截率"] >= c60["坏客户拦截率"]
+    assert len(cutoff_curve(df, 40, 95)) == 56
+    seg = segment_validation_table(df)
+    assert len(seg) == 2 and set(seg["客群"]) == {"工薪稳定客群", "波动收入客群（小微/自由职业）"}
 
 
 @pytest.mark.parametrize("page", ["首页", "客户初筛与方案", "客群数据总览", "评分卡检验", "智能客服与话术"])
