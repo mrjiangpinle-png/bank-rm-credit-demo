@@ -1,8 +1,12 @@
-"""评分卡检验：KS、AUC 与分数段违约率（不依赖机器学习库，便于讲清计算过程）。"""
+"""评分卡检验：KS、AUC、分数段违约率、准入阈值模拟与分客群对比。"""
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
+
+STABLE_OCCUPATIONS = ("国企/机关/事业单位", "上市/大型民企职员", "普通民企职员")
 
 
 def score_curve(df: pd.DataFrame, score_col: str = "预估风险评分", target_col: str = "是否违约") -> pd.DataFrame:
@@ -35,3 +39,73 @@ def score_band_table(df: pd.DataFrame, score_col: str = "预估风险评分", ta
     table = df.groupby(bands, observed=True)[target_col].agg(客户数="count", 违约数="sum", 违约率="mean").reset_index()
     table.columns = ["分数段", "客户数", "违约数", "违约率"]
     return table
+
+
+def cutoff_metrics(
+    df: pd.DataFrame, threshold: int, score_col: str = "预估风险评分", target_col: str = "是否违约",
+) -> dict[str, Any]:
+    """测算在指定准入分数线（score >= threshold 通过）下的业务与风险平衡指标。"""
+    total = len(df)
+    total_bad = int(df[target_col].sum())
+    total_good = total - total_bad
+    if total == 0:
+        raise ValueError("样本为空")
+
+    approved = df[df[score_col] >= threshold]
+    rejected = df[df[score_col] < threshold]
+
+    approved_cnt = len(approved)
+    rejected_cnt = len(rejected)
+    approved_bad = int(approved[target_col].sum()) if approved_cnt else 0
+    rejected_bad = int(rejected[target_col].sum()) if rejected_cnt else 0
+    rejected_good = rejected_cnt - rejected_bad
+
+    return {
+        "准入分数线": threshold,
+        "通过客户数": approved_cnt,
+        "拒绝客户数": rejected_cnt,
+        "通过率": approved_cnt / total,
+        "拒绝率": rejected_cnt / total,
+        "通过客群违约数": approved_bad,
+        "通过客群违约率": (approved_bad / approved_cnt) if approved_cnt else 0.0,
+        "拦截坏客户数": rejected_bad,
+        "坏客户拦截率": (rejected_bad / total_bad) if total_bad else 0.0,
+        "误伤好客户数": rejected_good,
+        "误伤好客户率": (rejected_good / total_good) if total_good else 0.0,
+    }
+
+
+def cutoff_curve(
+    df: pd.DataFrame, start: int = 40, end: int = 95,
+    score_col: str = "预估风险评分", target_col: str = "是否违约",
+) -> pd.DataFrame:
+    """生成不同准入分数线下的通过率与通过客群违约率曲线表。"""
+    return pd.DataFrame([cutoff_metrics(df, t, score_col, target_col) for t in range(start, end + 1)])
+
+
+def segment_validation_table(
+    df: pd.DataFrame, score_col: str = "预估风险评分", target_col: str = "是否违约",
+) -> pd.DataFrame:
+    """对比工薪稳定客群与波动收入客群的违约率、KS 与 AUC。"""
+    segment = df["职业类型"].apply(lambda occ: "工薪稳定客群" if occ in STABLE_OCCUPATIONS else "波动收入客群（小微/自由职业）")
+    rows: list[dict[str, Any]] = []
+    for name in ("工薪稳定客群", "波动收入客群（小微/自由职业）"):
+        sub = df[segment == name]
+        if sub.empty:
+            continue
+        bad_cnt = int(sub[target_col].sum())
+        good_cnt = len(sub) - bad_cnt
+        if bad_cnt > 0 and good_cnt > 0:
+            ks, _, auc = ks_auc(score_curve(sub, score_col, target_col))
+        else:
+            ks, auc = 0.0, 0.5
+        rows.append({
+            "客群": name,
+            "客户数": len(sub),
+            "违约数": bad_cnt,
+            "违约率": bad_cnt / len(sub),
+            "平均评分": float(sub[score_col].mean()),
+            "KS": ks,
+            "AUC": auc,
+        })
+    return pd.DataFrame(rows)
