@@ -74,6 +74,7 @@ def generate_mock_customers(num_records: int = 3000, seed: int = 2026) -> list[d
             age=age, occupation=occupation, work_years=work_years, monthly_income=monthly_income,
             existing_monthly_debt=existing_debt, credit_score=credit_score, overdue_12m=overdue,
             loan_amount=amount, loan_term_months=term, annual_rate_pct=annual_rate, bank_aum_wan=aum_wan,
+            loan_purpose=purpose,
         )
 
         # ---- 违约：由真实偿债压力和还款意愿决定，不使用 result ----
@@ -90,7 +91,8 @@ def generate_mock_customers(num_records: int = 3000, seed: int = 2026) -> list[d
             "模拟信用分": credit_score, "近12个月逾期次数": overdue, "本行资产AUM_万元": aum_wan,
             "贷款用途": purpose, "申请金额_元": amount, "贷款期限_月": term, "参考年化利率_%": annual_rate,
             "综合负债收入比_%": round(result["combined_dti"] * 100, 1), "预估风险评分": result["total_score"],
-            "风险等级": result["risk_level"], "初筛结论": result["segment_tag"], "是否违约": is_default,
+            "风险等级": result["risk_level"], "初筛结论": result["segment_tag"],
+            "触发红线": int(bool(result["vetoes"])), "是否违约": is_default,
         })
     return rows
 

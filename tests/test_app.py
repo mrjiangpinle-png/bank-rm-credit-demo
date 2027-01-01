@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 from src.disclosure import annualized_irr_pct, build_cost_disclosure
 from src.faq_assistant import load_faq_kb, match_faq, parse_loan_calculation
 from src.risk_engine import (
+    BUSINESS_PURPOSE,
     PROHIBITED_PURPOSES,
     assess_customer_risk,
     build_repayment_schedule,
@@ -101,6 +102,15 @@ def test_repayment_schedule_sums_to_principal(method):
     assert sched["monthly"][-1]["剩余本金"] == 0.0
 
 
+def test_business_purpose_never_gets_consumer_loan():
+    salaried = assess(loan_purpose=BUSINESS_PURPOSE)
+    assert salaried["status"] == "review" and any("经营实体" in n for n in salaried["reasons"])
+    owner = assess(loan_purpose=BUSINESS_PURPOSE, occupation="小微企业主/个体户")
+    for result in (salaried, owner):
+        assert not any("消费贷" in p for p in result["products"])
+        assert any("营业执照" in d for d in result["documents"])
+
+
 # ---- 成本明示 ----
 def test_cost_without_fees_equals_contract_rate():
     assert build_cost_disclosure(principal=120_000, annual_rate_pct=3.85, term_months=36)["total_annual_pct"] == pytest.approx(3.85)
@@ -157,6 +167,7 @@ def test_cutoff_and_segment_validation():
     c60 = cutoff_metrics(df, 60)
     c80 = cutoff_metrics(df, 80)
     assert c80["通过率"] < c60["通过率"]
+    assert c60["通过客户数"] == ((df["预估风险评分"] >= 60) & (df["触发红线"] == 0)).sum()
     assert c80["坏客户拦截率"] >= c60["坏客户拦截率"]
     assert len(cutoff_curve(df, 40, 95)) == 56
     seg = segment_validation_table(df)
@@ -181,11 +192,32 @@ def test_all_cases_and_bad_input_render():
     assert not app.exception and any("工作年限" in e.value for e in app.error)
 
 
-def test_report_opens():
+def _report_text(**case) -> str:
     from src.report import build_report
-    loan = {"amount": 300_000.0, "term": 36, "rate": 4.2}
-    args = dict(loan_amount=loan["amount"], loan_term_months=36, annual_rate_pct=4.2)
-    data = build_report(customer_ref="C001", customer=GOOD, loan=loan, result=assess_customer_risk(**GOOD, **args),
-                        plans=compare_loan_plans(GOOD, **args),
-                        disclosure=build_cost_disclosure(principal=300_000, annual_rate_pct=4.2, term_months=36))
-    assert "个人信贷初筛报告" in "\n".join(p.text for p in Document(BytesIO(data)).paragraphs)
+    args = dict(loan_amount=300_000.0, loan_term_months=36, annual_rate_pct=4.2, guarantee_rate_pct=1.0, **case)
+    stress = run_stress_test(monthly_income=GOOD["monthly_income"], existing_monthly_debt=0.0, loan_amount=300_000.0,
+                             loan_term_months=36, annual_rate_pct=4.2, guarantee_rate_pct=1.0)
+    data = build_report(
+        customer_ref="C001", customer=GOOD, loan={"amount": 300_000.0, "term": 36, "rate": 4.2, "purpose": case["loan_purpose"]},
+        result=assess_customer_risk(**GOOD, **args), plans=compare_loan_plans(GOOD, **args), stress=stress,
+        disclosure=build_cost_disclosure(principal=300_000, annual_rate_pct=4.2, term_months=36, guarantee_rate_pct=1.0))
+    doc = Document(BytesIO(data))
+    return "\n".join([p.text for p in doc.paragraphs] + [c.text for t in doc.tables for row in t.rows for c in row.cells])
+
+
+def test_report_covers_purpose_fee_and_stress():
+    text = _report_text(loan_purpose="购车分期")
+    for word in ("购车分期", "增信服务费", "还款压力测试", "总息费"):
+        assert word in text
+
+
+def test_declined_report_omits_plans_and_costs():
+    text = _report_text(loan_purpose=PROHIBITED_PURPOSES[1])
+    assert "用途不合规" in text and "还款压力测试" not in text and "综合融资成本" not in text
+
+
+def test_home_button_opens_the_case():
+    app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+    next(b for b in app.button if "完整初筛" in b.label).click().run()
+    assert not app.exception and app.sidebar.radio[0].value == "客户初筛与方案"
+    assert app.selectbox(key="rm_preset").value.startswith("案例 3")

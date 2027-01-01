@@ -44,15 +44,19 @@ def score_band_table(df: pd.DataFrame, score_col: str = "预估风险评分", ta
 def cutoff_metrics(
     df: pd.DataFrame, threshold: int, score_col: str = "预估风险评分", target_col: str = "是否违约",
 ) -> dict[str, Any]:
-    """测算在指定准入分数线（score >= threshold 通过）下的业务与风险平衡指标。"""
+    """测算指定准入分数线下的通过率与风险指标。
+
+    与实际初筛一致：先排除触发红线的客户，再看分数是否达到 threshold。
+    """
     total = len(df)
     total_bad = int(df[target_col].sum())
     total_good = total - total_bad
     if total == 0:
         raise ValueError("样本为空")
 
-    approved = df[df[score_col] >= threshold]
-    rejected = df[df[score_col] < threshold]
+    veto = df["触发红线"].astype(bool) if "触发红线" in df else pd.Series(False, index=df.index)
+    passed = (df[score_col] >= threshold) & ~veto
+    approved, rejected = df[passed], df[~passed]
 
     approved_cnt = len(approved)
     rejected_cnt = len(rejected)
@@ -64,6 +68,7 @@ def cutoff_metrics(
         "准入分数线": threshold,
         "通过客户数": approved_cnt,
         "拒绝客户数": rejected_cnt,
+        "红线拦截数": int(veto.sum()),
         "通过率": approved_cnt / total,
         "拒绝率": rejected_cnt / total,
         "通过客群违约数": approved_bad,

@@ -49,6 +49,16 @@ PROHIBITED_PURPOSES = [
     "归还信用卡/以贷养贷（禁入）",
 ]
 LOAN_PURPOSES = ALLOWED_PURPOSES + PROHIBITED_PURPOSES
+BUSINESS_PURPOSE = "经营资金周转"
+
+# 用途决定产品和用途凭证：消费贷不能用于经营，经营用途必须走经营贷
+PURPOSE_RULES: dict[str, tuple[str, str]] = {
+    "个人消费装修": ("信用消费贷", "装修合同或报价单"),
+    "购车分期": ("汽车分期贷款", "购车合同及首付款凭证"),
+    "教育/医疗备付": ("信用消费贷", "缴费通知或费用清单"),
+    "日常周转消费": ("信用消费贷", "消费用途说明及后续消费凭证"),
+    BUSINESS_PURPOSE: ("个人经营性贷款", "营业执照、近 6 个月经营收款流水及采购或租赁合同"),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -367,13 +377,18 @@ def assess_customer_risk(
     if not (customer_vetoes or plan_vetoes) and over_limit:
         notes.insert(0, f"申请金额高于参考额度 {suggested / 10000:.1f} 万元" if suggested else "测算后的参考额度低于起贷金额")
 
+    # 受薪人员申报经营用途：先核实是否真有经营实体，不能直接推进
+    purpose_mismatch = loan_purpose == BUSINESS_PURPOSE and occupation not in SELF_EMPLOYED
+    if purpose_mismatch:
+        notes.insert(0, "申报经营用途，但职业为受薪人员，需核实是否有真实经营实体")
+
     if customer_vetoes:
         status = "decline"
     elif plan_vetoes:
         status = "adjust"
     elif total_score < 60:
         status = "decline"
-    elif total_score >= 80 and overdue_12m <= 1 and combined_dti <= POLICY["comfort_dti"] and not over_limit:
+    elif total_score >= 80 and overdue_12m <= 1 and combined_dti <= POLICY["comfort_dti"] and not over_limit and not purpose_mismatch:
         status = "recommend"
     else:
         status = "review"
@@ -382,6 +397,7 @@ def assess_customer_risk(
         status=status, occupation=occupation, loan_amount=loan_amount, payment=payment, suggested=suggested,
         overdue_12m=overdue_12m, credit_score=credit_score, combined_dti=combined_dti, over_limit=over_limit,
         term_over=loan_term_months > max_term, max_term=max_term, purpose_veto=purpose_veto, loan_purpose=loan_purpose,
+        purpose_mismatch=purpose_mismatch,
     )
     return {
         "status": status,
@@ -413,7 +429,7 @@ def assess_customer_risk(
 def _build_profile(
     *, status: str, occupation: str, loan_amount: float, payment: float, suggested: float, overdue_12m: int,
     credit_score: int, combined_dti: float, over_limit: bool, term_over: bool, max_term: int,
-    purpose_veto: bool = False, loan_purpose: str = "个人消费装修",
+    purpose_veto: bool = False, loan_purpose: str = "个人消费装修", purpose_mismatch: bool = False,
 ) -> dict[str, Any]:
     """根据结论生成标签、产品、材料和对客话术。"""
     amount_wan = f"{loan_amount / 10000:g}"
@@ -425,8 +441,10 @@ def _build_profile(
         "现有贷款、信用卡对账单或结清证明",
         "可选增信：共同借款人收入证明、定期存单、房产证等",
     ]
-    if occupation == "小微企业主/个体户" or loan_purpose == "经营资金周转":
-        review_docs.append("营业执照及近半年经营收款流水")
+    product, purpose_doc = PURPOSE_RULES.get(loan_purpose, PURPOSE_RULES["日常周转消费"])
+    review_docs.append(f"用途凭证：{purpose_doc}")
+    if occupation == "小微企业主/个体户" and loan_purpose != BUSINESS_PURPOSE:
+        review_docs.append("营业执照及近半年经营收款流水（用于核实收入）")
 
     if purpose_veto:
         return {
@@ -447,8 +465,8 @@ def _build_profile(
             "risk_level": "低风险",
             "segment_tag": "优先跟进",
             "decision": "建议优先跟进，可按当前方案准备申请材料。",
-            "products": ["信用消费贷（主推）", "信用卡分期（备选）", "放款后可维护代发工资、存款等日常业务"],
-            "documents": ["身份证原件与实名手机号", "近 6 个月工资或常用账户流水", "公积金/个税收入记录"],
+            "products": [f"{product}（主推）", "放款后可维护代发工资、存款等日常业务"],
+            "documents": ["身份证原件与实名手机号", "近 6 个月工资或常用账户流水", "公积金、个税或纳税记录", f"用途凭证：{purpose_doc}"],
             "rm_script": (
                 f"您好！按您提供的信息初步测算，申请 {amount_wan} 万元，每月大约还 {payment:,.0f} 元，"
                 "占收入的比例比较合适。您方便的话，准备一下近半年流水和个税或公积金记录，我帮您整理申请材料。"
@@ -468,7 +486,7 @@ def _build_profile(
             "risk_level": "高风险",
             "segment_tag": "方案需调整",
             "decision": "当前方案触发红线，不建议按此提交；调整金额、期限或借款人后重新测算。",
-            "products": ["降低金额或调整期限后的信用消费贷", "增加共同借款人的联合申请", "有足值抵押物时，转介抵押贷专员评估"],
+            "products": [f"降低金额或调整期限后的{product}", "增加共同借款人的联合申请", "有足值抵押物时，转介抵押贷专员评估"],
             "documents": review_docs,
             "rm_script": (
                 f"您好！按申请 {amount_wan} 万元测算，每月大约还 {payment:,.0f} 元。" + tip
@@ -478,6 +496,8 @@ def _build_profile(
 
     if status == "review":
         asks = []
+        if purpose_mismatch:
+            asks.append("营业执照和实际经营情况")
         if overdue_12m:
             asks.append("之前逾期的情况和结清时间")
         if occupation in SELF_EMPLOYED:
@@ -495,7 +515,7 @@ def _build_profile(
             "risk_level": "中风险",
             "segment_tag": "人工复核",
             "decision": "建议人工尽调复核，核实材料后再决定是否提交。",
-            "products": ["控制额度的信用消费贷", "存单或房产等抵质押类贷款（如有担保物）", "增加共同借款人的联合申请"],
+            "products": [f"控制额度的{product}", "存单或房产等抵质押类贷款（如有担保物）", "增加共同借款人的联合申请"],
             "documents": review_docs,
             "rm_script": "您好！您的申请可以继续评估，我需要先和您核实一下" + "、".join(asks[:3]) + "。" + tip + closing,
         }
